@@ -1,108 +1,96 @@
+import io
+import json
 import tempfile
-import runpy
 import unittest
+from datetime import date
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import patch
+from urllib.error import HTTPError
 from xml.etree import ElementTree
 
-import requests
+import generate_readme as g
 
-import generate_readme
-
-
-def response(data=None, status=200):
-    result = Mock(status_code=status)
-    result.json.return_value = data
-    if status >= 400:
-        result.raise_for_status.side_effect = requests.HTTPError(str(status))
-    return result
+GITHUB = {"data": {"user": {
+    "repositories": {"totalCount": 5},
+    "contributionsCollection": {"contributionCalendar": {"totalContributions": 1794}},
+}}}
 
 
-class ReadmeTests(unittest.TestCase):
-    @patch("requests.get", side_effect=requests.HTTPError("https://api.github.com/repos/private/example"))
-    def test_cli_does_not_expose_private_urls(self, get):
-        with self.assertRaises(SystemExit) as error:
-            runpy.run_path(str(Path(generate_readme.__file__)), run_name="__main__")
-        self.assertEqual(
-            str(error.exception),
-            "GitHub API request failed; existing profile stats were preserved.",
-        )
+def monkeytype(rows, rank=5, count=1000):
+    return {"data": {
+        "personalBests": {"time": {"60": rows}},
+        "allTimeLbs": {"time": {"60": {"english": {"rank": rank, "count": count}}}},
+    }}
 
-    @patch("generate_readme.requests.get")
-    def test_authenticated_stats_and_timeouts(self, get):
-        get.side_effect = [
-            response({"login": "PatrykAnz"}),
-            response([{"name": "example", "owner": {"login": "PatrykAnz"}}]),
-            response([{"login": "patrykanz", "contributions": 12}]),
-            response({"Python": 600}),
-        ]
-        self.assertEqual(
-            generate_readme.get_github_stats("PatrykAnz", "test-token"),
-            {"repos": 1, "commits": 12, "loc": 10},
-        )
-        for call in get.call_args_list:
-            self.assertEqual(call.kwargs["timeout"], 20)
 
-    @patch("generate_readme.requests.get")
-    def test_pagination_and_empty_repository(self, get):
-        repo = {"name": "example", "owner": {"login": "PatrykAnz"}}
-        # Generate one no-content contributor response and one empty language map per repo.
-        get.side_effect = [response([repo] * 100), response([])] + [
-            item for _ in range(100) for item in (response(status=204), response({}))
-        ]
-        self.assertEqual(
-            generate_readme.get_github_stats("PatrykAnz"),
-            {"repos": 100, "commits": 0, "loc": 0},
-        )
-        self.assertEqual(get.call_args_list[1].kwargs["params"]["page"], 2)
+def row(wpm, language="english", punctuation=False, numbers=False):
+    return {"wpm": wpm, "language": language, "punctuation": punctuation, "numbers": numbers}
 
-    @patch("generate_readme.requests.get")
-    def test_contributors_pagination(self, get):
-        get.side_effect = [
-            response([{"name": "example", "owner": {"login": "PatrykAnz"}}]),
-            response([{"login": "someone-else", "contributions": 1}] * 100),
-            response([{"login": "PatrykAnz", "contributions": 7}]),
-            response({}),
-        ]
-        self.assertEqual(
-            generate_readme.get_github_stats("PatrykAnz"),
-            {"repos": 1, "commits": 7, "loc": 0},
-        )
-        self.assertEqual(get.call_args_list[2].kwargs["params"]["page"], 2)
 
-    def test_api_failures_preserve_existing_svg(self):
-        repo = {"name": "example", "owner": {"login": "PatrykAnz"}}
-        cases = [
-            [response(status=401)],
-            [response({"login": "PatrykAnz"}), response(status=403)],
-            [response({"login": "PatrykAnz"}), response([repo]), response(status=500)],
-            [response({"login": "PatrykAnz"}), response([repo]), response([]), response(status=503)],
-            [requests.Timeout("GitHub timed out")],
-        ]
+def failure(code):
+    return HTTPError("https://api.github.com/graphql", code, "error", {}, None)
+
+
+def reply(data):
+    return io.BytesIO(json.dumps(data).encode())
+
+
+@patch("generate_readme.time.sleep")
+@patch("generate_readme.urlopen")
+class ProfileTests(unittest.TestCase):
+    def test_svg_shows_each_number_next_to_its_label(self, urlopen, sleep):
+        urlopen.side_effect = [reply(GITHUB), reply(monkeytype([row(90), row(124.4), row(150, "polish")]))]
+        with tempfile.TemporaryDirectory() as directory:
+            svg = Path(directory) / "neofetch.svg"
+            g.generate_neofetch_svg(svg, github_token="token", today=date(2026, 12, 25))
+            texts = [e.text for e in ElementTree.parse(svg).iter("{http://www.w3.org/2000/svg}text")]
+            self.assertEqual(list(Path(directory).iterdir()), [svg])
+        self.assertEqual(texts[texts.index("Repositories:") + 1], "5 public")
+        self.assertEqual(texts[texts.index("Contributions:") + 1], "1,794 in the last year")
+        self.assertEqual(texts[texts.index("Uptime:") + 1], "22 years")
+        self.assertIn("Typing (MT: 124WPM, Top 1%) • Cycling (PB 150km in 1 day) • Gym", texts)
+        request = urlopen.call_args_list[0].args[0]
+        self.assertEqual(request.get_header("Authorization"), "Bearer token")
+        self.assertEqual(json.loads(request.data)["variables"], {"login": "PatrykAnz"})
+
+    def test_failures_keep_the_previous_svg(self, urlopen, sleep):
+        cases = {
+            "no token": ("", []),
+            "expired token": ("token", [failure(401)]),
+            "outage": ("token", [failure(502)] * 3),
+            "graphql error": ("token", [reply({"data": {"user": None}, "errors": [{}]})]),
+        }
         with tempfile.TemporaryDirectory() as directory:
             svg = Path(directory) / "neofetch.svg"
             svg.write_text("previous stats")
-            for replies in cases:
-                with self.subTest(replies=replies), patch(
-                    "generate_readme.requests.get", side_effect=replies
-                ):
-                    with self.assertRaises(requests.RequestException):
-                        generate_readme.generate_neofetch_svg(svg, github_token="test-token")
+            for name, (token, replies) in cases.items():
+                with self.subTest(name):
+                    urlopen.side_effect = replies
+                    with self.assertRaises((OSError, ValueError)):
+                        g.generate_neofetch_svg(svg, github_token=token)
                     self.assertEqual(svg.read_text(), "previous stats")
 
-    @patch.dict("os.environ", {"MONKEYTYPE_USERNAME": ""})
-    @patch("generate_readme.get_github_stats", return_value={"repos": 1, "commits": 12, "loc": 10})
-    def test_svg_replacement_and_write_failure(self, stats):
-        with tempfile.TemporaryDirectory() as directory:
-            svg = Path(directory) / "neofetch.svg"
-            generate_readme.generate_neofetch_svg(svg)
-            ElementTree.parse(svg)
-            previous = svg.read_bytes()
-            with patch("generate_readme.os.replace", side_effect=OSError("disk error")):
-                with self.assertRaises(OSError):
-                    generate_readme.generate_neofetch_svg(svg)
-            self.assertEqual(svg.read_bytes(), previous)
-            self.assertEqual(list(Path(directory).iterdir()), [svg])
+    def test_retries_only_temporary_errors(self, urlopen, sleep):
+        urlopen.side_effect = [failure(503), TimeoutError(), reply({"ok": True})]
+        self.assertEqual(g.fetch_json("https://example.com"), {"ok": True})
+        urlopen.reset_mock()
+        urlopen.side_effect = failure(404)
+        with self.assertRaises(HTTPError):
+            g.fetch_json("https://example.com")
+        self.assertEqual(urlopen.call_count, 1)
+
+    def test_monkeytype_counts_only_plain_english(self, urlopen, sleep):
+        for rows in ([row(150, "polish")], [row(150, punctuation=True)], [row(150, numbers=True)], []):
+            with self.subTest(rows=rows):
+                urlopen.side_effect = [reply(monkeytype(rows))]
+                self.assertIsNone(g.get_monkeytype_stats("PatrykAnz"))
+        urlopen.side_effect = [reply(monkeytype([row(100)], rank=60, count=1000))]
+        self.assertEqual(g.get_monkeytype_stats("PatrykAnz"), {"wpm": 100, "top_percent": 6})
+
+    def test_age(self, urlopen, sleep):
+        born = date(2004, 1, 28)
+        self.assertEqual(g.calculate_age(born, date(2027, 1, 27)), 22)
+        self.assertEqual(g.calculate_age(born, date(2027, 1, 28)), 23)
 
 
 if __name__ == "__main__":
